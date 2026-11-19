@@ -753,6 +753,12 @@ func stopReasonForIteratorEnd(
 ///
 /// Note: this uses `asyncEval()` and there may be an async evaluation running after a call to `next()`.
 public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
+    private struct RawTokenSampling {
+        let mask: GenerationComponents.RawTokenLogitMask
+        let stops: Set<Int>
+        let unknown: Int?
+    }
+
     let model: any LanguageModel
 
     /// Per-call model state (e.g. M-RoPE rope deltas), seeded from the
@@ -770,9 +776,12 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
     }
     var processor: LogitProcessor?
     let sampler: LogitSampler
+    private var rawTokenSampling: RawTokenSampling? = nil
+    private var hasRawTokenMask: Bool { rawTokenSampling != nil }
+    fileprivate var maskedStopTokenIDs: Set<Int>? { rawTokenSampling?.stops }
 
     public var tokenCount = 0
-    /// MLX fault that ended generation. A nil `next()` is otherwise indistinguishable from EOS.
+    /// Compute or sampling fault that ended generation.
     public private(set) var generationFault: (any Error)?
     public let maxTokens: Int?
 
@@ -836,7 +845,8 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
         cacheStorage: KVCacheStorage,
         state: LMOutput.State? = nil,
         parameters: GenerateParameters,
-        components: GenerationComponents = .init()
+        components: GenerationComponents = .init(),
+        rawTokenStops: Set<Int>? = nil, rawUnknownToken: Int? = nil
     ) throws {
         let kvCachePlan = cacheStorage.plan
         let cacheStorage = try kvCachePlan.validated(cacheStorage)
@@ -846,13 +856,25 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
         self.y = input.text
         self.cacheStorage = cacheStorage
 
-        try components.validate(parameters: parameters)
+        try components.validate(parameters: parameters, supportsRawTokenMask: rawTokenStops != nil)
+        if let rawTokenStops, let factory = components.rawTokenLogitMaskFactory {
+            try Task.checkCancellation()
+            self.rawTokenSampling = RawTokenSampling(
+                mask: factory(), stops: rawTokenStops, unknown: rawUnknownToken)
+        }
         self.processor = components.logitProcessor(parameters: parameters)
         self.sampler = parameters.sampler()
         self.maxTokens = parameters.maxTokens
 
-        self.promptPrefillTime = try measure {
-            try prepare(input: input, prefill: parameters.prefill)
+        if hasRawTokenMask, let maxTokens, maxTokens <= 0 { return }
+        do {
+            self.promptPrefillTime = try measure {
+                try prepare(input: input, prefill: parameters.prefill)
+            }
+        } catch {
+            // An opt-in prefill can fail before a worker exists to drain the stream.
+            if hasRawTokenMask { Stream.defaultStream.synchronize() }
+            throw error
         }
     }
 
@@ -909,6 +931,7 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
     }
 
     mutating func prepare(input: LMInput, prefill: PrefillParameters = .init()) throws {
+        if hasRawTokenMask { try Task.checkCancellation() }
         processor?.prompt(input.text.tokens)
         let inputLength = input.text.cacheSequenceLength
 
@@ -922,7 +945,7 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
             y = tokens
 
             // evaluate the remainder of the prompt -- this primes the pump
-            let token = step(previous: y)
+            let token = try step(previous: y)
             y = .init(tokens: token)
             asyncEval(y.tokens)
 
@@ -935,7 +958,7 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
             cacheStorage.commitProcessedTokens(inputLength)
             // carry the prefill state into decode, as step(previous:) does for later steps
             self.state = result.state
-            y = .init(tokens: convertToToken(logits: result.logits))
+            y = .init(tokens: try convertToToken(logits: result.logits))
             asyncEval(y.tokens)
 
             break
@@ -944,10 +967,32 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
         try kvCachePlan.applyAndValidate(to: cacheStorage)
     }
 
-    mutating func convertToToken(logits: MLXArray) -> MLXArray {
+    mutating func convertToToken(logits: MLXArray, previousToken: Int? = nil) throws -> MLXArray {
+        if hasRawTokenMask {
+            try Task.checkCancellation()
+            guard logits.ndim == 3, logits.dim(0) == 1, logits.dim(1) > 0, logits.dim(2) > 0
+            else { throw RawTokenSamplingError.invalidLogits }
+        }
         // process the logits (one hot array of possible tokens)
         var logits = logits[0..., -1, 0...]
         logits = processor?.process(logits: logits) ?? logits
+        if let rawTokenSampling {
+            try Task.checkCancellation()
+            guard logits.ndim == 2, logits.dim(0) == 1, logits.dim(1) > 0,
+                  logits.dtype.isFloatingPoint
+            else { throw RawTokenSamplingError.invalidLogits }
+            let mask = try rawTokenSampling.mask(logits, previousToken)
+            try Task.checkCancellation()
+            guard mask.dtype == .bool, mask.shape == logits.shape else {
+                throw RawTokenSamplingError.invalidMask
+            }
+            let allowed = MLX.logicalAnd(mask, MLX.isFinite(logits))
+            let hasCandidate = MLX.any(allowed)
+            guard try readAfterSettledEval({ eval(hasCandidate) }, { hasCandidate.item(Bool.self) })
+            else { throw RawTokenSamplingError.noFiniteCandidate }
+            logits = MLX.which(allowed, logits, MLXArray(-Float.infinity).asType(logits.dtype))
+            try Task.checkCancellation()
+        }
 
         // transform logits back to a token
         let y = sampler.sample(logits: logits)
@@ -958,7 +1003,7 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
     }
 
     /// Evaluate the next token and return the new token (y), updating cache state
-    mutating func step(previous: LMInput.Text) -> MLXArray {
+    mutating func step(previous: LMInput.Text, previousToken: Int? = nil) throws -> MLXArray {
         let result = withPreparedCache(cache, lengths: previous.sequenceLengths) {
             model(previous[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: state)
         }
@@ -968,7 +1013,42 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
         // Apply dynamic cache quantization after each step
         kvCachePlan.apply(to: cacheStorage)
 
-        return convertToToken(logits: result.logits)
+        return try convertToToken(logits: result.logits, previousToken: previousToken)
+    }
+
+    private mutating func nextMaskedRawToken(sampling: RawTokenSampling) -> Int? {
+        do {
+            try Task.checkCancellation()
+            let previous = y
+            let selected = try readAfterSettledEval({ eval(previous.tokens) }) {
+                previous.tokens.item(Int.self)
+            }
+            try Task.checkCancellation()
+            let isStop = sampling.stops.contains(selected)
+            if !isStop, selected == sampling.unknown {
+                throw RawTokenSamplingError.unexpectedUnknownToken
+            }
+            // The fresh raw cache ends here. Do not draw beyond EOS or the cap.
+            if !isStop, maxTokens != tokenCount + 1 {
+                do {
+                    let token = try step(previous: previous, previousToken: selected)
+                    y = .init(tokens: token)
+                    asyncEval([token] + cache.flatMap { $0.state })
+                } catch {
+                    // Preserve the settled token when its lookahead fails.
+                    generationFault = error
+                }
+            }
+            try Task.checkCancellation()
+            if tokenCount % 256 == 0 {
+                MLX.Memory.clearCache()
+            }
+            tokenCount += 1
+            return selected
+        } catch {
+            generationFault = error
+            return nil
+        }
     }
 
     mutating public func next() -> Int? {
@@ -985,11 +1065,19 @@ public struct TokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
         // loop never returns to a pool boundary on its own; without this,
         // long generations grow host memory without bound.
         return autoreleasepool {
+            if let rawTokenSampling { return nextMaskedRawToken(sampling: rawTokenSampling) }
+
             // save current value -- this will be returned
             let previousY = y
 
             // compute the next state and async eval the next token
-            let token = step(previous: previousY)
+            let token: MLXArray
+            do {
+                token = try step(previous: previousY)
+            } catch {
+                generationFault = error
+                return nil
+            }
             y = .init(tokens: token)
             // Evaluate the cache state together with the token: caches update
             // through functional ops (concatenation, slice assignment), and an
@@ -2274,9 +2362,25 @@ public func generateTokensTask(
     components: GenerationComponents = .init(),
     wiredMemoryTicket: WiredMemoryTicket? = nil
 ) throws -> (AsyncStream<TokenGeneration>, Task<Void, Never>) {
-    let iterator = try TokenIterator(
-        input: input, model: context.model, cache: cache, state: state,
-        parameters: parameters, components: components)
+    let iterator: TokenIterator
+    if components.rawTokenLogitMaskFactory != nil {
+        guard cache == nil, state == nil else {
+            throw RawTokenSamplingError.unsupportedGenerationPath
+        }
+        try Task.checkCancellation()
+        let plan = try parameters.kvCachePlan()
+        iterator = try TokenIterator(
+            input: input, model: context.model,
+            cacheStorage: KVCacheStorage(try context.model.newCache(parameters: parameters), plan: plan),
+            parameters: parameters, components: components,
+            rawTokenStops: buildStopTokenIds(
+                modelConfiguration: context.configuration, tokenizer: context.tokenizer),
+            rawUnknownToken: context.tokenizer.unknownTokenId)
+    } else {
+        iterator = try TokenIterator(
+            input: input, model: context.model, cache: cache, state: state,
+            parameters: parameters, components: components)
+    }
     return generateTokenTask(
         promptTokenCount: input.text.tokens.size,
         modelConfiguration: context.configuration,
@@ -2427,7 +2531,8 @@ private func generateLoopTask<
             var tokenCount = 0
             var stopReason: GenerateStopReason?
 
-            var stopTokenIds = buildStopTokenIds(
+            let maskedStopTokenIDs = (iterator as? TokenIterator)?.maskedStopTokenIDs
+            var stopTokenIds = maskedStopTokenIDs ?? buildStopTokenIds(
                 modelConfiguration: modelConfiguration,
                 tokenizer: tokenizer
             )
@@ -2451,7 +2556,9 @@ private func generateLoopTask<
                 }
 
                 // Check for end-of-sequence tokens
-                if token == tokenizer.unknownTokenId || stopTokenIds.contains(token) {
+                if (maskedStopTokenIDs == nil && token == tokenizer.unknownTokenId)
+                    || stopTokenIds.contains(token)
+                {
                     let deliverToHandler =
                         includeStopToken
                         || (handler.receivesStopTokens && stopTokenIds.contains(token))
@@ -2491,8 +2598,9 @@ private func generateLoopTask<
                 }
             }
 
+            let fault = stopReason == nil || maskedStopTokenIDs != nil
+                ? (iterator as? any GenerationFaultRecording)?.generationFault : nil
             if stopReason == nil {
-                let fault = (iterator as? any GenerationFaultRecording)?.generationFault
                 stopReason = stopReasonForIteratorEnd(
                     taskCancelled: Task.isCancelled,
                     generationFault: fault,
@@ -2518,7 +2626,7 @@ private func generateLoopTask<
             let generateTime = now - start
 
             let mtpStats = iterator as? MTPStatsCollecting
-            let info = GenerateCompletionInfo(
+            var info = GenerateCompletionInfo(
                 promptTokenCount: promptTokenCount,
                 generationTokenCount: tokenCount,
                 promptTime: promptTime + iterator.promptPrefillTime,
@@ -2529,6 +2637,7 @@ private func generateLoopTask<
                 passthroughReason: mtpStats?.passthroughReason,
                 speculativeDecodingTelemetry: iterator.speculativeDecodingTelemetry
             )
+            if maskedStopTokenIDs != nil { info.generationFault = fault }
             _ = continuation.yield(handler.infoEvent(info))
 
             // Synchronize with the stream to ensure tasks are completed
@@ -2610,6 +2719,9 @@ public struct GenerateCompletionInfo: Sendable {
 
     /// Reason generation stopped.
     public let stopReason: GenerateStopReason
+
+    /// The typed fault from a generation using the raw-token allow mask.
+    public fileprivate(set) var generationFault: (any Error)? = nil
 
     /// Total tokens proposed by the MTP drafter across all speculation rounds
     /// in this stream, or nil for non-MTP iterators. Sourced from the

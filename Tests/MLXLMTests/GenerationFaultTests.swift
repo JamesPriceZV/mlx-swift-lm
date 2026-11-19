@@ -77,6 +77,106 @@ struct GenerationFaultTests {
         )
     }
 
+    @Test("Raw mask rejects invalid prefill rows and unsupported routes")
+    func rawMaskPrefillAndUnsupportedRoutes() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let input = LMInput(tokens: MLXArray([Int32(1)]))
+            let parameters = GenerateParameters(maxTokens: 2, temperature: 0)
+            var components = GenerationComponents()
+            components.rawTokenLogitMaskFactory = {
+                { _, _ in throw SentinelFault(marker: "prefill") }
+            }
+            components = components.appendingParameterValidator { _ in }
+            for direct in [false, true] {
+                let model = MetadataCountingLanguageModel(tokenID: 5, directPrefill: direct)
+                #expect(throws: SentinelFault.self) {
+                    _ = try generateTokensTask(
+                        input: input, parameters: parameters, context: rawContext(model),
+                        components: components)
+                }
+            }
+            let model = MetadataCountingLanguageModel(tokenID: 5)
+            #expect(throws: RawTokenSamplingError.unsupportedGenerationPath) {
+                _ = try TokenIterator(
+                    input: input, model: model, parameters: parameters, components: components)
+            }
+            #expect(model.forwardCount == 0)
+
+            components.rawTokenLogitMaskFactory = {
+                { logits, _ in MLXArray.zeros(logits.shape, dtype: .bool) }
+            }
+            #expect(throws: RawTokenSamplingError.noFiniteCandidate) {
+                _ = try generateTokensTask(
+                    input: input, parameters: parameters, context: rawContext(model),
+                    components: components)
+            }
+            components.rawTokenLogitMaskFactory = {
+                { _, _ in MLXArray([true]) }
+            }
+            #expect(throws: RawTokenSamplingError.invalidMask) {
+                _ = try generateTokensTask(
+                    input: input, parameters: parameters, context: rawContext(model),
+                    components: components)
+            }
+        }
+    }
+
+    @Test("Raw mask preserves selected EOS and cap, and publishes typed lookahead faults")
+    func rawMaskSettlesSelectedTokens() async throws {
+        try await Device.withDefaultDevice(.cpu) {
+            let input = LMInput(tokens: MLXArray([Int32(1)]))
+            for (stopIDs, cap, expected, forwardCount, cancelLookahead) in [
+                (Set([5]), 2, GenerateStopReason.stop, 1, false),
+                (Set<Int>(), 1, .length, 1, false),
+                (Set<Int>(), 2, .cancelled, 2, false),
+                (Set<Int>(), 2, .cancelled, 2, true),
+            ] {
+                var components = GenerationComponents()
+                components.rawTokenLogitMaskFactory = {
+                    { logits, preceding in
+                        if let preceding {
+                            if cancelLookahead {
+                                withUnsafeCurrentTask { $0?.cancel() }
+                            } else {
+                                throw SentinelFault(marker: "after \(preceding)")
+                            }
+                        }
+                        return MLXArray.ones(logits.shape, dtype: .bool)
+                    }
+                }
+                let model = MetadataCountingLanguageModel(tokenID: 5)
+                let (stream, worker) = try generateTokensTask(
+                    input: input, parameters: .init(maxTokens: cap, temperature: 0),
+                    context: rawContext(model, stopIDs: stopIDs),
+                    includeStopToken: true, components: components)
+                var tokens: [Int] = []
+                var final: GenerateCompletionInfo?
+                for await event in stream {
+                    if let token = event.token { tokens.append(token) }
+                    if let info = event.info { final = info }
+                }
+                await worker.value
+                let info = try #require(final)
+                #expect(tokens == (cancelLookahead ? [] : [5]))
+                #expect(info.stopReason == expected)
+                #expect(info.generationTokenCount == tokens.count)
+                #expect(model.forwardCount == forwardCount)
+                let fault = expected == .cancelled && !cancelLookahead
+                    ? SentinelFault(marker: "after 5") : nil
+                #expect((info.generationFault as? SentinelFault) == fault)
+                #expect((info.generationFault is CancellationError) == cancelLookahead)
+            }
+        }
+    }
+
+    private func rawContext(
+        _ model: MetadataCountingLanguageModel, stopIDs: Set<Int> = []
+    ) -> ModelContext {
+        ModelContext(
+            configuration: .init(id: "raw-mask-fault", eosTokenIds: stopIDs), model: model,
+            processor: TestInputProcessor(), tokenizer: TestTokenizer())
+    }
+
     @Test("Settled reads return synthetic token ids")
     func settledReadsReturnSyntheticTokenIDs() throws {
         // Requires the MLX GPU runtime. Not executed by this generator.
@@ -263,20 +363,25 @@ private final class MetadataCountingLanguageModel: Module, LanguageModel {
     let tokenID: Int
     let vocabulary = 8
     let logits: Logits
+    let directPrefill: Bool
     private(set) var forwardCount = 0
     private(set) var forwardRanks: [Int] = []
     private(set) var forwardLengths: [Int] = []
 
-    init(tokenID: Int, logits: Logits = .constant) {
+    init(tokenID: Int, logits: Logits = .constant, directPrefill: Bool = false) {
         self.tokenID = tokenID
         self.logits = logits
+        self.directPrefill = directPrefill
         super.init()
     }
 
     func prepare(
         _ input: LMInput, cache _: [KVCache], state _: LMOutput.State?, prefill _: PrefillParameters
     ) throws -> PrepareResult {
-        .tokens(input.text)
+        if directPrefill {
+            return .logits(LMOutput(logits: constantLogits(batch: 1, positions: 1)))
+        }
+        return .tokens(input.text)
     }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

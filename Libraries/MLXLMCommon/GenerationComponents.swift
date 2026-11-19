@@ -26,6 +26,13 @@ import MLX
 /// let session = ChatSession(model, components: components)
 /// ```
 public struct GenerationComponents: Sendable {
+    /// Return a Boolean allow mask with the same shape as the logits. The
+    /// second argument is the preceding selected token ID, or nil at prefill.
+    public typealias RawTokenLogitMask = (MLXArray, Int?) throws -> MLXArray
+
+    /// Optional per-generation mask for ``generateTokensTask`` with a fresh cache.
+    /// Disallowed and nonfinite logits are replaced with negative infinity.
+    public var rawTokenLogitMaskFactory: (@Sendable () -> RawTokenLogitMask)? = nil
 
     /// Optional factory producing a custom ``LogitProcessor`` that is composed
     /// after the built-in penalty processor, see ``logitProcessor(parameters:)``.
@@ -67,14 +74,14 @@ public struct GenerationComponents: Sendable {
         _ factory: @escaping @Sendable () -> any LogitProcessor
     ) -> Self {
         let existingFactory = logitProcessorFactory
-        return Self(
-            logitProcessorFactory: {
-                guard let existing = existingFactory?() else {
-                    return factory()
-                }
-                return ChainedLogitProcessor(processors: [existing, factory()])
-            },
-            parameterValidator: parameterValidator)
+        var copy = self
+        copy.logitProcessorFactory = {
+            guard let existing = existingFactory?() else {
+                return factory()
+            }
+            return ChainedLogitProcessor(processors: [existing, factory()])
+        }
+        return copy
     }
 
     /// Return a copy with an additional generation-parameter validator.
@@ -86,16 +93,23 @@ public struct GenerationComponents: Sendable {
         _ validator: @escaping @Sendable (GenerateParameters) throws -> Void
     ) -> Self {
         let existingValidator = parameterValidator
-        return Self(
-            logitProcessorFactory: logitProcessorFactory,
-            parameterValidator: { parameters in
-                try existingValidator?(parameters)
-                try validator(parameters)
-            })
+        var copy = self
+        copy.parameterValidator = { parameters in
+            try existingValidator?(parameters)
+            try validator(parameters)
+        }
+        return copy
     }
 
     /// Validate generation parameters for every configured component.
     public func validate(parameters: GenerateParameters) throws {
+        try validate(parameters: parameters, supportsRawTokenMask: false)
+    }
+
+    func validate(parameters: GenerateParameters, supportsRawTokenMask: Bool) throws {
+        guard rawTokenLogitMaskFactory == nil || supportsRawTokenMask else {
+            throw RawTokenSamplingError.unsupportedGenerationPath
+        }
         try parameterValidator?(parameters)
     }
 
@@ -121,4 +135,13 @@ public struct GenerationComponents: Sendable {
             return ChainedLogitProcessor(processors: [penalty, custom])
         }
     }
+}
+
+/// A raw-token generation could not safely use its requested allow mask.
+public enum RawTokenSamplingError: Error, Equatable {
+    case unsupportedGenerationPath
+    case invalidLogits
+    case invalidMask
+    case noFiniteCandidate
+    case unexpectedUnknownToken
 }
