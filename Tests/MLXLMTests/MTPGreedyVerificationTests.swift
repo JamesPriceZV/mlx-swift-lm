@@ -30,7 +30,7 @@ private func sequentialGreedyVerification(
 @Suite(.serialized)
 struct MTPGreedyVerificationTests {
     @Test(arguments: [2, 4, 8], [DType.float32, .float16, .bfloat16])
-    func matchesSequentialVerification(blockSize: Int, dtype: DType) {
+    func matchesSequentialVerification(blockSize: Int, dtype: DType) throws {
         for accepted in 0 ..< blockSize {
             var data = [Float](repeating: -10, count: blockSize * 32)
             for row in 0 ..< blockSize {
@@ -42,7 +42,7 @@ struct MTPGreedyVerificationTests {
             let logits = MLXArray(data, [blockSize, 32]).asType(dtype)
             let drafts = MLXArray(Array(repeating: Int32(7), count: blockSize - 1))
             let reference = sequentialGreedyVerification(logits: logits, draftTokens: drafts)
-            let batched = batchedGreedyMTPVerification(logits: logits, draftTokens: drafts)
+            let batched = try batchedGreedyMTPVerification(logits: logits, draftTokens: drafts)
 
             #expect(batched.accepted == accepted)
             #expect(batched.accepted == reference.accepted)
@@ -64,7 +64,7 @@ struct MTPGreedyVerificationTests {
                 0, 1, 2, 3, 4, 5, 6, 100,
             ], [4, 8])
         let drafts = MLXArray([Int32(6), 6, 7])
-        let batched = batchedGreedyMTPVerification(
+        let batched = try batchedGreedyMTPVerification(
             logits: suppressor.process(logits: logits), draftTokens: drafts)
         let reference = sequentialGreedyVerification(
             logits: concatenated(
@@ -77,7 +77,7 @@ struct MTPGreedyVerificationTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MTP_GREEDY_BENCHMARK"] == "1"))
-    func benchmarkVerification() {
+    func benchmarkVerification() throws {
         let clock = ContinuousClock()
         let iterations = 100
         let repetitions = 5
@@ -95,12 +95,12 @@ struct MTPGreedyVerificationTests {
                 var sequentialTimes = [Double]()
                 var batchedTimes = [Double]()
                 var checksum = 0
-                func measure(batched: Bool, iterations: Int) -> Double {
+                func measure(batched: Bool, iterations: Int) throws -> Double {
                     let start = clock.now
                     for _ in 0 ..< iterations {
                         let result =
                             batched
-                            ? batchedGreedyMTPVerification(logits: logits, draftTokens: drafts)
+                            ? try batchedGreedyMTPVerification(logits: logits, draftTokens: drafts)
                             : sequentialGreedyVerification(logits: logits, draftTokens: drafts)
                         checksum += result.accepted + result.tokens.count
                     }
@@ -108,11 +108,11 @@ struct MTPGreedyVerificationTests {
                     return (Double(elapsed.seconds) * 1e6 + Double(elapsed.attoseconds) / 1e12)
                         / Double(iterations)
                 }
-                _ = measure(batched: false, iterations: 20)
-                _ = measure(batched: true, iterations: 20)
+                _ = try measure(batched: false, iterations: 20)
+                _ = try measure(batched: true, iterations: 20)
                 for repetition in 0 ..< repetitions {
                     for batched in repetition.isMultiple(of: 2) ? [false, true] : [true, false] {
-                        let elapsed = measure(batched: batched, iterations: iterations)
+                        let elapsed = try measure(batched: batched, iterations: iterations)
                         if batched {
                             batchedTimes.append(elapsed)
                         } else {

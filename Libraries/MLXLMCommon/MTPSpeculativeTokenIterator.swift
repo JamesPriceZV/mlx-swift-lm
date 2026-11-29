@@ -17,11 +17,11 @@ enum MTPInitializationError: Error, LocalizedError {
 
 func batchedGreedyMTPVerification(
     logits: MLXArray, draftTokens: MLXArray
-) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
+) throws -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
     let targetTokens = argMax(logits, axis: -1)
     // Materialize drafts and target samples together with one GPU readback.
-    let tokens = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
-        .asArray(Int.self)
+    let combined = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
+    let tokens = try readAfterSettledEval({ eval(combined) }) { combined.asArray(Int.self) }
     let numDraft = draftTokens.size
     var accepted = 0
     while accepted < numDraft, tokens[accepted] == tokens[numDraft + accepted] {
@@ -63,7 +63,7 @@ func batchedGreedyMTPVerification(
 /// args; drafter holds no target-derived state — the target and optional
 /// per-stream drafter cache are passed as parameters to `draftBlock(...)` so
 /// drafter instances are safe to share across iterators).
-public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol, GenerationFaultRecording {
 
     var y: LMInput.Text
 
@@ -102,6 +102,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
     public var tokenCount: Int { telemetry.emittedTokenCount }
     public let maxTokens: Int?
+    /// MLX fault that ended generation.
+    public private(set) var generationFault: (any Error)?
     /// Total tokens proposed per round (`blockSize - 1` drafted, plus the
     /// bonus token from the previous verify). Mirrors mlx-vlm's
     /// `draft_block_size` parameter.
@@ -363,6 +365,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             var logits = result.logits[0..., -1, 0...]
             logits = processor?.process(logits: logits) ?? logits
             let token = sampler.sample(logits: logits)
+            let tokenID = try readAfterSettledEval({ eval(token) }) { token.item(Int.self) }
             processor?.didSample(token: token)
             y = .init(tokens: token)
             mainState = result.state
@@ -381,7 +384,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // the iterator silently starts 1 position ahead of an
             // equivalent autoregressive run, violating speculative
             // decoding's bit-exact-equivalence-to-greedy guarantee.
-            pendingTokens.append(token.item(Int.self))
+            pendingTokens.append(tokenID)
             recordLogProbabilities(of: [token], sampledFrom: [logits])
 
             // the model reported per-chunk progress; the bonus forward above
@@ -397,6 +400,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             var logits = prefillResult.logits[0..., -1, 0...]
             logits = processor?.process(logits: logits) ?? logits
             let token = sampler.sample(logits: logits)
+            let tokenID = try readAfterSettledEval({ eval(token) }) { token.item(Int.self) }
             processor?.didSample(token: token)
             y = .init(tokens: token)
             mainState = prefillResult.state
@@ -436,6 +440,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 var newLogits = primed.logits[0..., -1, 0...]
                 newLogits = processor?.process(logits: newLogits) ?? newLogits
                 let newToken = sampler.sample(logits: newLogits)
+                let newTokenID = try readAfterSettledEval({ eval(newToken) }) {
+                    newToken.item(Int.self)
+                }
                 processor?.didSample(token: newToken)
                 y = .init(tokens: newToken)
                 // Yield BOTH bonuses to the consumer, in sample order.
@@ -443,15 +450,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 // re-prime forward, now committed in cache); `newToken` is
                 // the prefill-position-N+1 sample that becomes the input
                 // to the first speculateRound.
-                pendingTokens.append(token.item(Int.self))
-                pendingTokens.append(newToken.item(Int.self))
+                pendingTokens.append(tokenID)
+                pendingTokens.append(newTokenID)
                 recordLogProbabilities(
                     of: [token, newToken], sampledFrom: [logits, newLogits])
                 committedPendingTokenCount = 1
             } else {
                 // Prefill state already carried drafter keys; the single
                 // bonus is the input to the first speculateRound.
-                pendingTokens.append(token.item(Int.self))
+                pendingTokens.append(tokenID)
                 recordLogProbabilities(of: [token], sampledFrom: [logits])
             }
         }
@@ -592,6 +599,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             return
         }
 
+        defer {
+            if let round, mainCacheStorage.roundIsOpen {
+                mainCacheStorage.rollback(round)
+                mainState = state
+            }
+            if generationFault != nil {
+                pendingTokens.removeAll(keepingCapacity: true)
+                pendingLogProbabilities.removeAll(keepingCapacity: true)
+                // The drafter may have already advanced its reference-backed cache.
+                drafterState = nil
+            }
+        }
+
         // Slice the hidden at the slot that produced the newly-accepted
         // bonus's prediction. Round 1: last (and only) position. Round 2+:
         // index `lastRoundAccepted`, matching mlx-lm's
@@ -678,16 +698,24 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if sampler is ArgMaxSampler, processor == nil || processor is SuppressTokensProcessor {
             var logits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
             logits = processor?.process(logits: logits) ?? logits
-            let result = batchedGreedyMTPVerification(
-                logits: logits, draftTokens: flatDraftTokens)
+            guard
+                let result = capturingGenerationFault(&generationFault, {
+                    try batchedGreedyMTPVerification(logits: logits, draftTokens: flatDraftTokens)
+                })
+            else { return }
             pendingTokens.append(contentsOf: result.tokens)
             accepted = result.accepted
             recordLogProbabilities(
                 of: [MLXArray(result.tokens)], sampledFrom: [logits[0 ..< (accepted + 1)]])
             emittedFinalToken = result.finalToken
         } else {
-            eval(flatDraftTokens)
-            let draftTokensList = flatDraftTokens.asArray(Int.self)
+            guard
+                let draftTokensList = capturingGenerationFault(&generationFault, {
+                    try readAfterSettledEval({ eval(flatDraftTokens) }) {
+                        flatDraftTokens.asArray(Int.self)
+                    }
+                })
+            else { return }
 
             var finalToken: MLXArray?
             var emittedTokens = [MLXArray]()
@@ -696,8 +724,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 var logits = mainLogits[0..., verifyStart + i, 0...]
                 logits = processor?.process(logits: logits) ?? logits
                 let targetToken = sampler.sample(logits: logits)
-                eval(targetToken)
-                let targetTokenValue = targetToken.item(Int.self)
+                guard
+                    let targetTokenValue = capturingGenerationFault(&generationFault, {
+                        try readAfterSettledEval({ eval(targetToken) }) { targetToken.item(Int.self) }
+                    })
+                else { return }
                 processor?.didSample(token: targetToken)
                 pendingTokens.append(targetTokenValue)
                 emittedTokens.append(targetToken)
@@ -715,9 +746,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 var logits = mainLogits[0..., verifyStart + accepted, 0...]
                 logits = processor?.process(logits: logits) ?? logits
                 let bonus = sampler.sample(logits: logits)
-                eval(bonus)
+                guard
+                    let bonusID = capturingGenerationFault(&generationFault, {
+                        try readAfterSettledEval({ eval(bonus) }) { bonus.item(Int.self) }
+                    })
+                else { return }
                 processor?.didSample(token: bonus)
-                pendingTokens.append(bonus.item(Int.self))
+                pendingTokens.append(bonusID)
                 emittedTokens.append(bonus)
                 emittedLogits.append(logits)
                 finalToken = bonus
@@ -846,9 +881,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         var logits = result.logits[0..., -1, 0...]
         logits = processor?.process(logits: logits) ?? logits
         let token = sampler.sample(logits: logits)
+        guard
+            let tokenInt = capturingGenerationFault(&generationFault, {
+                try readAfterSettledEval({ eval(token) }) { token.item(Int.self) }
+            })
+        else { return nil }
         processor?.didSample(token: token)
-        eval(token)
-        let tokenInt = token.item(Int.self)
 
         if maintainingDrafterState,
             let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
@@ -906,13 +944,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
     /// Generates the next token with the main model alone and makes its log probabilities current.
     private mutating func emitPassthroughStep() -> Int? {
-        guard let step = passthroughStep() else { return nil }
+        guard let step = passthroughStep() else {
+            lastLogProbabilities = nil
+            return nil
+        }
         lastLogProbabilities = step.logProbabilities
         telemetry.recordGeneratedToken()
         return step.token
     }
 
     public mutating func next() -> Int? {
+        guard generationFault == nil else { return nil }
         if let maxTokens, tokenCount >= maxTokens {
             return nil
         }
@@ -939,6 +981,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         committedPendingTokenCount = 0
         autoreleasepool { speculateRound() }
 
+        guard generationFault == nil else {
+            lastLogProbabilities = nil
+            return nil
+        }
         if pendingTokens.isEmpty {
             // speculateRound chose passthrough -- fall through.
             return passthrough ? emitPassthroughStep() : nil
@@ -1001,7 +1047,7 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
 
     private mutating func finalizeDrafterContinuation(discardedTargetTokens: Int) {
         finalizedContinuation = nil
-        guard !passthrough else { return }
+        guard generationFault == nil, !passthrough else { return }
         guard let resumableDrafter = drafter as? any ResumableMTPDrafterModel else { return }
         guard mainCacheStorage.processedTokenCount > 0 else { return }
         guard var currentDrafterState = drafterState, let targetBoundaryHidden else {
